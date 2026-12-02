@@ -22,3 +22,4 @@ pub mod collections_store;
 
 pub mod api_status;
 pub mod devapi;
+pub mod share;

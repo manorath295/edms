@@ -34,6 +34,30 @@ use compute::tagops::{
     BulkTagRequest, RenameTagRequest,
 };
 
+// ── Share subsystem ──────────────────────────────────────────────────────────
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use compute::share::{
+    aggregator::{AggregateConfig, EndpointEntry, aggregate_collection},
+    archive::{audit_bundle_zip, place_into_import},
+    chunker::{Chunk, ChunkAssembler, ChunkReader},
+    ipc_types::{
+        ShareAggregateRequest, ShareAggregateResponse,
+        ShareCleanupRequest, ShareCleanupResponse,
+        ShareInitSessionRequest, ShareInitSessionResponse,
+        ShareReadChunkRequest, ShareReadChunkResponse,
+        ShareReassembleRequest, ShareReassembleResponse,
+        ShareReceiveChunkRequest, ShareReceiveChunkResponse,
+        ShareResumeStatusRequest, ShareResumeStatusResponse,
+        ShareTransferStateRequest, ShareTransferStateResponse,
+        TransferUpdatePayload,
+    },
+    session::{
+        SessionInitConfig, ShareError, ShareManifest, ShareSessionManager, ShareSource,
+        StagedBundleReader, validate_collection_name,
+    },
+    transfer::{TransferRecord, TransferStatus, TransferStore},
+};
+
 // IpcRequest/IpcCallback are defined in Tara's ipc.rs.
 // We redefine them here — they just need to match the JSON shape.
 #[derive(serde::Deserialize)]
@@ -443,6 +467,44 @@ async fn dispatch(task: &str, payload: Value) -> (bool, Value, Option<String>) {
         // Dev API: /api/history/
         "api_history_test" => run(payload, compute::devapi::history::history_ops_inner).await,
 
+        // ── Share subsystem ──────────────────────────────────────────────────
+        // These tasks are called by the Relay Server to drive collection
+        // sharing from source EDMS → (WebRTC) → destination EDMS.
+        // Every handler is synchronous (pure FS), so we run on a blocking
+        // thread and return a JSON-serialized ShareIpcResult.
+
+        "share_init_session" => {
+            share_init_session(payload).await
+        }
+
+        "share_aggregate" => {
+            share_aggregate(payload).await
+        }
+
+        "share_read_chunk" => {
+            share_read_chunk(payload).await
+        }
+
+        "share_receive_chunk" => {
+            share_receive_chunk(payload).await
+        }
+
+        "share_reassemble" => {
+            share_reassemble(payload).await
+        }
+
+        "share_transfer_state" => {
+            share_transfer_state(payload).await
+        }
+
+        "share_resume_status" => {
+            share_resume_status(payload).await
+        }
+
+        "share_cleanup" => {
+            share_cleanup(payload).await
+        }
+
         unknown => {
             let msg = format!("unknown task: '{}'", unknown);
             eprintln!("[edms-child] {msg}");
@@ -477,4 +539,542 @@ where
         }
         Err(e) => (false, Value::Null, Some(e)),
     }
+}
+
+// ── Share handler helpers ────────────────────────────────────────────────────
+//
+// Each handler validates session/collection paths via `ShareSessionManager`,
+// runs blocking filesystem work on `spawn_blocking`, and maps results directly
+// to `(success, result, error)` matching the `IpcCallback` contract.
+
+fn ipc_ok<T: serde::Serialize>(data: T) -> (bool, Value, Option<String>) {
+    match serde_json::to_value(data) {
+        Ok(val) => (true, val, None),
+        Err(e) => (false, Value::Null, Some(format!("response serialize error: {e}"))),
+    }
+}
+
+fn ipc_err(msg: impl Into<String>) -> (bool, Value, Option<String>) {
+    (false, Value::Null, Some(msg.into()))
+}
+
+fn resolve_edms_root(explicit: Option<&str>) -> std::path::PathBuf {
+    match explicit {
+        Some(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => std::env::var_os("EDMS_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(compute::folder_manager::default_root_path),
+    }
+}
+
+/// `share_init_session` — create an isolated share session workspace, optionally
+/// normalizing a ZIP archive or takeout directory into `bundle.zip`, and persist `manifest.json`.
+async fn share_init_session(payload: Value) -> (bool, Value, Option<String>) {
+    let req: ShareInitSessionRequest = match serde_json::from_value(payload) {
+        Ok(r) => r,
+        Err(e) => return ipc_err(format!("payload deserialise error: {e}")),
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let edms_root = resolve_edms_root(req.edms_root.as_deref());
+
+        let source = match (&req.source_zip_path, &req.source_dir_path) {
+            (Some(_), Some(_)) => {
+                return ipc_err("supply either source_zip_path or source_dir_path, not both");
+            }
+            (Some(p), None) => Some(ShareSource::ZipFile(std::path::PathBuf::from(p))),
+            (None, Some(p)) => Some(ShareSource::Directory(std::path::PathBuf::from(p))),
+            (None, None) => None,
+        };
+
+        let config = SessionInitConfig {
+            session_id: req.session_id.clone(),
+            collection_name: req.collection_name.clone(),
+            chunk_size: req.chunk_size,
+            source,
+        };
+
+        let mgr = ShareSessionManager::from_edms_root(&edms_root);
+        match mgr.init_session(config) {
+            Ok(session) => ipc_ok(ShareInitSessionResponse {
+                session_id: session.manifest.session_id,
+                session_dir: session.session_dir.to_string_lossy().to_string(),
+                collection_name: session.manifest.collection_name,
+                chunk_size: session.manifest.chunk_size,
+                bundle_path: session
+                    .staged_bundle_path
+                    .map(|p| p.to_string_lossy().to_string()),
+                bundle_checksum: session.manifest.file_checksum,
+                bundle_size: session.manifest.total_file_size,
+                total_chunks: session.manifest.total_chunks,
+            }),
+            Err(e) => ipc_err(e.to_string()),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| ipc_err(format!("task panicked: {e}")))
+}
+
+/// `share_aggregate` — copy EQP data files for the requested endpoints into
+/// `{session_dir}/staged/`, and by default package them into normalized `bundle.zip`.
+async fn share_aggregate(payload: Value) -> (bool, Value, Option<String>) {
+    let req: ShareAggregateRequest = match serde_json::from_value(payload) {
+        Ok(r) => r,
+        Err(e) => return ipc_err(format!("payload deserialise error: {e}")),
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let edms_root = resolve_edms_root(req.edms_root.as_deref());
+        let mgr = ShareSessionManager::from_edms_root(&edms_root);
+        let session_dir = match mgr.resolve_session_dir(&req.session_id) {
+            Ok(d) => d,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+        if !session_dir.is_dir() {
+            return ipc_err(format!("share session not found: {}", req.session_id));
+        }
+
+        let endpoints = if !req.endpoints.is_empty() {
+            req.endpoints
+        } else {
+            req.endpoint_ids
+                .into_iter()
+                .map(|eid| EndpointEntry {
+                    eid,
+                    endpoint_url: None,
+                })
+                .collect()
+        };
+
+        let eqp_root = edms_root.join("storage").join("globalEQPData");
+        let config = AggregateConfig {
+            session_dir: session_dir.clone(),
+            collection_name: req.collection_name,
+            eqp_root,
+            endpoints,
+            extra_manifest_meta: req.extra_manifest_meta,
+        };
+
+        let agg = match aggregate_collection(config) {
+            Ok(r) => r,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+
+        if req.stage_bundle {
+            match mgr.stage_source(&req.session_id, ShareSource::Directory(agg.staged_dir)) {
+                Ok(manifest) => {
+                    let bundle_path = manifest
+                        .staged_file_name
+                        .as_deref()
+                        .map(|name| session_dir.join(name).to_string_lossy().to_string());
+                    ipc_ok(ShareAggregateResponse {
+                        session_id: req.session_id,
+                        eids_copied: agg.eids_copied,
+                        files_copied: agg.files_copied,
+                        missing_eids: agg.missing_eids,
+                        bundle_path,
+                        bundle_checksum: manifest.file_checksum,
+                        bundle_size: manifest.total_file_size,
+                        total_chunks: manifest.total_chunks,
+                    })
+                }
+                Err(e) => ipc_err(e.to_string()),
+            }
+        } else {
+            ipc_ok(ShareAggregateResponse {
+                session_id: req.session_id,
+                eids_copied: agg.eids_copied,
+                files_copied: agg.files_copied,
+                missing_eids: agg.missing_eids,
+                bundle_path: None,
+                bundle_checksum: None,
+                bundle_size: None,
+                total_chunks: None,
+            })
+        }
+    })
+    .await
+    .unwrap_or_else(|e| ipc_err(format!("task panicked: {e}")))
+}
+
+/// `share_read_chunk` — O(1) seek and read of a single chunk from the staged bundle.
+async fn share_read_chunk(payload: Value) -> (bool, Value, Option<String>) {
+    let req: ShareReadChunkRequest = match serde_json::from_value(payload) {
+        Ok(r) => r,
+        Err(e) => return ipc_err(format!("payload deserialise error: {e}")),
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let edms_root = resolve_edms_root(req.edms_root.as_deref());
+        let mgr = ShareSessionManager::from_edms_root(&edms_root);
+        let session_dir = match mgr.resolve_session_dir(&req.session_id) {
+            Ok(d) => d,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+        let mut manifest = match mgr.load_manifest(&req.session_id) {
+            Ok(m) => m,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+
+        if let Some(override_size) = req.chunk_size {
+            if override_size == 0 {
+                return ipc_err("chunk_size must be greater than zero");
+            }
+            if override_size != manifest.chunk_size {
+                manifest.chunk_size = override_size;
+                if let Some(total_bytes) = manifest.total_file_size {
+                    match ShareManifest::calculate_total_chunks(total_bytes, override_size) {
+                        Ok(n) => manifest.total_chunks = Some(n),
+                        Err(e) => return ipc_err(e.to_string()),
+                    }
+                }
+            }
+        }
+
+        let staged_name = match manifest.staged_file_name.as_deref() {
+            Some(n) => n,
+            None => return ipc_err(format!("share session '{}' has no staged bundle", req.session_id)),
+        };
+        if staged_name.contains(['/', '\\', ':', '\0']) || staged_name == ".." {
+            return ipc_err(format!("unsafe staged_file_name in manifest: '{staged_name}'"));
+        }
+        let bundle_path = session_dir.join(staged_name);
+
+        let reader = match StagedBundleReader::open_from_path(&bundle_path, manifest) {
+            Ok(r) => r,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+
+        let mut chunk_reader = ChunkReader::new(reader);
+        match chunk_reader.read_chunk_at(req.chunk_index) {
+            Ok(Some(chunk)) => ipc_ok(ShareReadChunkResponse {
+                session_id: req.session_id,
+                chunk_index: chunk.index,
+                total_chunks: chunk.total_chunks,
+                offset: chunk.offset,
+                data_b64: B64.encode(&chunk.data),
+                checksum: chunk.checksum,
+                is_last: chunk.is_last,
+            }),
+            Ok(None) => ipc_err(format!("chunk_index {} out of range", req.chunk_index)),
+            Err(e) => ipc_err(e.to_string()),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| ipc_err(format!("task panicked: {e}")))
+}
+
+/// `share_receive_chunk` — verify SHA-256 and atomically write one received
+/// chunk to `{session_dir}/parts/`. Out-of-order delivery is fully supported.
+async fn share_receive_chunk(payload: Value) -> (bool, Value, Option<String>) {
+    let req: ShareReceiveChunkRequest = match serde_json::from_value(payload) {
+        Ok(r) => r,
+        Err(e) => return ipc_err(format!("payload deserialise error: {e}")),
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let edms_root = resolve_edms_root(req.edms_root.as_deref());
+        let mgr = ShareSessionManager::from_edms_root(&edms_root);
+        let session_dir = match mgr.resolve_session_dir(&req.session_id) {
+            Ok(d) => d,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+        let parts_dir = session_dir.join("parts");
+
+        let data = match B64.decode(&req.data_b64) {
+            Ok(b) => b,
+            Err(e) => return ipc_err(format!("base64 decode error: {e}")),
+        };
+
+        let chunk = Chunk {
+            index: req.chunk_index,
+            total_chunks: req.total_chunks,
+            offset: req.offset,
+            data,
+            checksum: req.checksum,
+            is_last: req.is_last,
+        };
+
+        let assembler = ChunkAssembler::new(parts_dir, req.total_chunks);
+        if let Err(e) = assembler.receive_chunk(&chunk) {
+            return ipc_err(e.to_string());
+        }
+
+        let received_count = match assembler.received_count() {
+            Ok(n) => n,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+        let is_complete = match assembler.is_complete() {
+            Ok(b) => b,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+
+        ipc_ok(ShareReceiveChunkResponse {
+            session_id: req.session_id,
+            chunk_index: req.chunk_index,
+            received_count,
+            total_chunks: req.total_chunks,
+            is_complete,
+        })
+    })
+    .await
+    .unwrap_or_else(|e| ipc_err(format!("task panicked: {e}")))
+}
+
+/// `share_reassemble` — reassemble all `total_chunks` parts into `bundle.zip`,
+/// verify full-file SHA-256, audit ZIP entries, and move to `storage/imports/compressed/collections/`.
+async fn share_reassemble(payload: Value) -> (bool, Value, Option<String>) {
+    let req: ShareReassembleRequest = match serde_json::from_value(payload) {
+        Ok(r) => r,
+        Err(e) => return ipc_err(format!("payload deserialise error: {e}")),
+    };
+
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = validate_collection_name(&req.collection_name) {
+            return ipc_err(e.to_string());
+        }
+        let edms_root = resolve_edms_root(req.edms_root.as_deref());
+        let mgr = ShareSessionManager::from_edms_root(&edms_root);
+        let session_dir = match mgr.resolve_session_dir(&req.session_id) {
+            Ok(d) => d,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+        let parts_dir = session_dir.join("parts");
+        let bundle_path = session_dir.join("bundle.zip");
+
+        let assembler = ChunkAssembler::new(parts_dir, req.total_chunks);
+        let assembly = match assembler.reassemble(&bundle_path) {
+            Ok(a) => a,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+
+        if !assembly.verify_against(&req.expected_checksum) {
+            let _ = std::fs::remove_file(&bundle_path);
+            return ipc_err(format!(
+                "checksum mismatch: reassembled bundle checksum '{}' does not match expected '{}'",
+                assembly.checksum, req.expected_checksum
+            ));
+        }
+
+        let report = match audit_bundle_zip(&bundle_path, &req.expected_checksum) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_file(&bundle_path);
+                return ipc_err(e.to_string());
+            }
+        };
+
+        let placed = match place_into_import(&bundle_path, &edms_root, &req.collection_name) {
+            Ok(p) => p,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+
+        if req.cleanup_parts {
+            let _ = assembler.cleanup_parts();
+        }
+
+        ipc_ok(ShareReassembleResponse {
+            session_id: req.session_id,
+            placed_path: placed.to_string_lossy().to_string(),
+            computed_checksum: report.computed_checksum,
+            file_size: report.file_size,
+            entry_count: report.entry_count,
+            has_manifest: report.has_manifest,
+        })
+    })
+    .await
+    .unwrap_or_else(|e| ipc_err(format!("task panicked: {e}")))
+}
+
+/// `share_transfer_state` — initialize, load, or atomically update `{session_dir}/transfer_state.json`.
+async fn share_transfer_state(payload: Value) -> (bool, Value, Option<String>) {
+    let req: ShareTransferStateRequest = match serde_json::from_value(payload) {
+        Ok(r) => r,
+        Err(e) => return ipc_err(format!("payload deserialise error: {e}")),
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let edms_root = resolve_edms_root(req.edms_root.as_deref());
+        let mgr = ShareSessionManager::from_edms_root(&edms_root);
+        let session_dir = match mgr.resolve_session_dir(&req.session_id) {
+            Ok(d) => d,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+        if let Err(e) = std::fs::create_dir_all(&session_dir) {
+            return ipc_err(e.to_string());
+        }
+
+        let store = TransferStore::new(&session_dir);
+        let record_res = if !store.exists() {
+            match req.init {
+                Some(init) => {
+                    let mut record = TransferRecord::new(
+                        &req.session_id,
+                        init.collection_name,
+                        init.source_edms_id,
+                        init.destination_edms_id,
+                    );
+                    if let Some(upd) = &req.update {
+                        if let Err(e) = apply_transfer_update(&mut record, upd) {
+                            return ipc_err(e.to_string());
+                        }
+                    }
+                    store.save(&record).map(|()| record)
+                }
+                None => Err(ShareError::SessionNotFound(req.session_id.clone())),
+            }
+        } else if let Some(upd) = &req.update {
+            store.update(|record| apply_transfer_update(record, upd))
+        } else {
+            store.load()
+        };
+
+        match record_res {
+            Ok(record) => ipc_ok(ShareTransferStateResponse {
+                transfer_id: record.transfer_id.to_string(),
+                session_id: record.session_id,
+                collection_name: record.collection_name,
+                source_edms_id: record.source_edms_id,
+                destination_edms_id: record.destination_edms_id,
+                status: record.status,
+                total_archive_size: record.total_archive_size,
+                total_chunk_count: record.total_chunk_count,
+                chunks_generated: record.chunks_generated,
+                chunks_sent: record.chunks_sent,
+                chunks_acknowledged: record.chunks_acknowledged,
+                chunks_verified: record.chunks_verified,
+                archive_checksum: record.archive_checksum,
+                error_message: record.error_message,
+                created_at: record.created_at,
+                updated_at: record.updated_at,
+                completed_at: record.completed_at,
+            }),
+            Err(e) => ipc_err(e.to_string()),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| ipc_err(format!("task panicked: {e}")))
+}
+
+fn apply_transfer_update(
+    record: &mut TransferRecord,
+    upd: &TransferUpdatePayload,
+) -> Result<(), ShareError> {
+    if upd.add_chunks_generated > 0 {
+        record.add_chunks_generated(upd.add_chunks_generated);
+    }
+    if upd.add_chunks_sent > 0 {
+        record.add_chunks_sent(upd.add_chunks_sent);
+    }
+    if upd.add_chunks_acknowledged > 0 {
+        record.add_chunks_acknowledged(upd.add_chunks_acknowledged);
+    }
+    if upd.add_chunks_verified > 0 {
+        record.add_chunks_verified(upd.add_chunks_verified);
+    }
+
+    if let (Some(size), Some(checksum), Some(count)) = (
+        upd.archive_size,
+        upd.archive_checksum.as_deref(),
+        upd.total_chunk_count,
+    ) {
+        record.set_archive_meta(size, checksum, count);
+    }
+
+    if let Some(reason) = &upd.fail_reason {
+        record.fail(reason);
+        return Ok(());
+    }
+
+    if let Some(status_str) = &upd.advance_to_status {
+        let new_status = status_str
+            .parse::<TransferStatus>()
+            .map_err(ShareError::SourceInput)?;
+        record.advance(new_status)?;
+    }
+
+    Ok(())
+}
+
+/// `share_resume_status` — report received and missing chunk indices on disk
+/// so interrupted transfers can resume without re-sending already persisted chunks.
+async fn share_resume_status(payload: Value) -> (bool, Value, Option<String>) {
+    let req: ShareResumeStatusRequest = match serde_json::from_value(payload) {
+        Ok(r) => r,
+        Err(e) => return ipc_err(format!("payload deserialise error: {e}")),
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let edms_root = resolve_edms_root(req.edms_root.as_deref());
+        let mgr = ShareSessionManager::from_edms_root(&edms_root);
+        let session_dir = match mgr.resolve_session_dir(&req.session_id) {
+            Ok(d) => d,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+
+        let parts_dir = session_dir.join("parts");
+        let assembler = ChunkAssembler::new(parts_dir, req.total_chunks);
+        let received_indices = match assembler.received_indices() {
+            Ok(v) => v,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+        let missing_indices = match assembler.missing_indices() {
+            Ok(v) => v,
+            Err(e) => return ipc_err(e.to_string()),
+        };
+        let received_count = received_indices.len() as u32;
+        let is_complete = missing_indices.is_empty() && received_count >= req.total_chunks;
+
+        ipc_ok(ShareResumeStatusResponse {
+            session_id: req.session_id,
+            total_chunks: req.total_chunks,
+            received_count,
+            is_complete,
+            received_indices,
+            missing_indices,
+        })
+    })
+    .await
+    .unwrap_or_else(|e| ipc_err(format!("task panicked: {e}")))
+}
+
+/// `share_cleanup` — safely remove a targeted `share_{session_id}` workspace
+/// and/or sweep expired sessions older than `max_age_secs`.
+async fn share_cleanup(payload: Value) -> (bool, Value, Option<String>) {
+    let req: ShareCleanupRequest = match serde_json::from_value(payload) {
+        Ok(r) => r,
+        Err(e) => return ipc_err(format!("payload deserialise error: {e}")),
+    };
+
+    if req.session_id.is_none() && req.max_age_secs.is_none() {
+        return ipc_err("must supply session_id or max_age_secs");
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let edms_root = resolve_edms_root(req.edms_root.as_deref());
+        let mgr = ShareSessionManager::from_edms_root(&edms_root);
+
+        let session_removed = match &req.session_id {
+            Some(sid) => match mgr.cleanup_session(sid) {
+                Ok(removed) => removed,
+                Err(e) => return ipc_err(e.to_string()),
+            },
+            None => false,
+        };
+
+        let expired_removed = match req.max_age_secs {
+            Some(secs) => match mgr.cleanup_expired_sessions(secs) {
+                Ok(ids) => ids,
+                Err(e) => return ipc_err(e.to_string()),
+            },
+            None => Vec::new(),
+        };
+
+        ipc_ok(ShareCleanupResponse {
+            session_removed,
+            expired_removed,
+        })
+    })
+    .await
+    .unwrap_or_else(|e| ipc_err(format!("task panicked: {e}")))
 }

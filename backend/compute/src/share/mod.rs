@@ -22,7 +22,6 @@ pub mod chunker;
 pub mod ipc_types;
 pub mod session;
 pub mod transfer;
-pub mod transport_proto;
 
 pub use session::{
     BundleSlice, DEFAULT_CANDIDATE_CHUNK_SIZE, DEFAULT_STAGED_BUNDLE_NAME, InitializedSession,
@@ -46,7 +45,8 @@ pub use chunker::{
 };
 
 pub use archive::{
-    audit_bundle_zip, create_normalized_zip, place_into_import, ZipAuditReport,
+    audit_bundle_zip, create_normalized_zip, create_normalized_zip_with_mode,
+    place_into_import, ZipAuditReport, ZipCompressionMode,
 };
 
 pub use ipc_types::{

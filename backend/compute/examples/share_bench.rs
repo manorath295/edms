@@ -1,27 +1,17 @@
-//! Head-to-head Rust benchmark comparing:
-//!   1. Current Disk Chunked Infra (`16 KB` vs `64 KB` via ChunkReader + ChunkAssembler)
-//!   2. Raw SHA-256 vs X25519 + HKDF-SHA256 + ChaCha20-Poly1305 AEAD throughput
-//!   3. Real End-to-End Transfer on localhost:
-//!        - Current `ChunkReader -> Base64 -> ChunkAssembler` (16 KB)
-//!        - Advait's `QUIC (quinn)` Direct 64 KB Stream (TLS 1.3 + E2E X25519/ChaCha20-Poly1305)
-//!        - Advait's `Encrypted WebSocket Relay (tokio-tungstenite)` 64 KB Fallback
-//!   4. Connection handshake timing (QUIC vs TCP+WebSocket)
+//! Production Share Benchmark comparing:
+//!   1. `ChunkAssembler` per-chunk IPC assembly vs `ChunkStreamAssembler` (32 KiB -> 64 KiB BufWriter, 1 sync_all)
+//!   2. Lightweight multi-threaded ZIP packaging modes (`DeflateDefault L6` vs `FastDeflateMt L1` vs `FastZstdMt L1` vs `Stored L0`)
 //!
 //! Run in release mode for real numbers:
 //!   cargo run --release --example share_bench
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use compute::share::archive::{ZipCompressionMode, create_normalized_zip_with_mode};
 use compute::share::chunker::{Chunk, ChunkAssembler, ChunkReader};
 use compute::share::session::{
     DEFAULT_CANDIDATE_CHUNK_SIZE, SessionInitConfig, ShareManifest, ShareSessionManager,
     StagedBundleReader, compute_file_sha256_streaming,
 };
-use compute::share::transport_proto::{
-    EphemeralQuicIdentity, PeerKeypair, STREAM_CHUNK_SIZE_64K, ShareE2eCipher,
-    make_quic_client_endpoint, make_quic_server_endpoint, receive_bundle_quic,
-    receive_bundle_ws_relay, send_bundle_quic, send_bundle_ws_relay, spawn_stateless_ws_relay,
-};
-use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -125,32 +115,7 @@ fn bench_local_chunk_stream(size_bytes: usize, src_bundle: &Path, sha: &str) -> 
     (secs * 1000.0, mb_per_sec(size_bytes, secs))
 }
 
-fn bench_crypto_slicing(size_bytes: usize, frame_size: usize, with_aead: bool) -> (f64, f64) {
-    let data = vec![0x5Au8; size_bytes];
-    let alice = PeerKeypair::generate();
-    let bob = PeerKeypair::generate();
-    let cipher = ShareE2eCipher::derive(&alice, &bob.public, "crypto-bench").unwrap();
-
-    let t0 = Instant::now();
-    let mut seq = 0u64;
-    let mut full_hasher = Sha256::new();
-    for chunk in data.chunks(frame_size) {
-        let _chunk_sha = Sha256::digest(chunk);
-        if with_aead {
-            let ct = cipher.seal(seq, chunk).unwrap();
-            let pt = cipher.open(seq, &ct).unwrap();
-            full_hasher.update(&pt);
-        } else {
-            full_hasher.update(chunk);
-        }
-        seq += 1;
-    }
-    let _digest = full_hasher.finalize();
-    let secs = t0.elapsed().as_secs_f64();
-    (secs * 1000.0, mb_per_sec(size_bytes, secs))
-}
-
-async fn bench_e2e_current_ipc_model(size_bytes: usize, src_bundle: &Path, sha: &str) -> (f64, f64) {
+fn bench_e2e_ipc_model(size_bytes: usize, src_bundle: &Path, sha: &str) -> (f64, f64) {
     let tmp = tempdir().unwrap();
     let total_chunks =
         ShareManifest::calculate_total_chunks(size_bytes as u64, DEFAULT_CANDIDATE_CHUNK_SIZE)
@@ -194,168 +159,27 @@ async fn bench_e2e_current_ipc_model(size_bytes: usize, src_bundle: &Path, sha: 
     (secs * 1000.0, mb_per_sec(size_bytes, secs))
 }
 
-async fn bench_e2e_quic(
-    size_bytes: usize,
-    src_bundle: &Path,
-    sha: &str,
-    with_e2e_aead: bool,
-) -> (f64, f64, f64) {
-    let tmp = tempdir().unwrap();
-    let srv_id = EphemeralQuicIdentity::generate().unwrap();
-    let pinned = srv_id.cert_sha256;
-    let (srv_ep, srv_addr) =
-        make_quic_server_endpoint("127.0.0.1:0".parse().unwrap(), srv_id).unwrap();
-    let cli_ep = make_quic_client_endpoint(pinned).unwrap();
-
-    let manifest = ShareManifest {
-        session_id: "quic-bench".into(),
-        collection_name: "bench".into(),
-        created_at: String::new(),
-        updated_at: String::new(),
-        status: compute::share::session::SessionStatus::Staged,
-        total_file_size: Some(size_bytes as u64),
-        chunk_size: STREAM_CHUNK_SIZE_64K,
-        total_chunks: Some(
-            ShareManifest::calculate_total_chunks(size_bytes as u64, STREAM_CHUNK_SIZE_64K)
-                .unwrap(),
-        ),
-        file_checksum: Some(sha.to_string()),
-        staged_file_name: Some("bundle.zip".into()),
-    };
-
-    let alice = PeerKeypair::generate();
-    let bob = PeerKeypair::generate();
-    let c_send = ShareE2eCipher::derive(&alice, &bob.public, "quic-bench").unwrap();
-    let c_recv = ShareE2eCipher::derive(&bob, &alice.public, "quic-bench").unwrap();
-
-    let t_hs = Instant::now();
-    // Measure raw QUIC handshake once cleanly on loopback
-    let hs_srv = tokio::spawn({
-        let srv_ep = srv_ep.clone();
-        async move {
-            let inc = srv_ep.accept().await.unwrap();
-            let _conn = inc.await.unwrap();
-        }
-    });
-    let _hs_cli = cli_ep.connect(srv_addr, "localhost").unwrap().await.unwrap();
-    let _ = hs_srv.await;
-    let handshake_ms = t_hs.elapsed().as_secs_f64() * 1000.0;
-
-    let out_zip = tmp.path().join("quic_recv.zip");
-    let recv_task = tokio::spawn(async move {
-        let cipher_ref = if with_e2e_aead { Some(&c_recv) } else { None };
-        receive_bundle_quic(&srv_ep, &out_zip, cipher_ref).await.unwrap()
-    });
-
-    let t0 = Instant::now();
-    let cipher_ref = if with_e2e_aead { Some(&c_send) } else { None };
-    let send_res = send_bundle_quic(
-        &cli_ep,
-        srv_addr,
-        src_bundle,
-        manifest,
-        STREAM_CHUNK_SIZE_64K,
-        cipher_ref,
-    )
-    .await
-    .unwrap();
-    let recv_res = recv_task.await.unwrap();
-    assert_eq!(send_res.sha256_hex, sha);
-    assert_eq!(recv_res.sha256_hex, sha);
-
-    let secs = t0.elapsed().as_secs_f64();
-    (handshake_ms, secs * 1000.0, mb_per_sec(size_bytes, secs))
-}
-
-async fn bench_e2e_ws_relay(size_bytes: usize, src_bundle: &Path, sha: &str) -> (f64, f64) {
-    let tmp = tempdir().unwrap();
-    let (relay_addr, relay_handle) = spawn_stateless_ws_relay().await.unwrap();
-
-    let manifest = ShareManifest {
-        session_id: "ws-bench".into(),
-        collection_name: "bench".into(),
-        created_at: String::new(),
-        updated_at: String::new(),
-        status: compute::share::session::SessionStatus::Staged,
-        total_file_size: Some(size_bytes as u64),
-        chunk_size: STREAM_CHUNK_SIZE_64K,
-        total_chunks: Some(
-            ShareManifest::calculate_total_chunks(size_bytes as u64, STREAM_CHUNK_SIZE_64K)
-                .unwrap(),
-        ),
-        file_checksum: Some(sha.to_string()),
-        staged_file_name: Some("bundle.zip".into()),
-    };
-
-    let alice = PeerKeypair::generate();
-    let bob = PeerKeypair::generate();
-    let c_send = ShareE2eCipher::derive(&alice, &bob.public, "ws-bench").unwrap();
-    let c_recv = ShareE2eCipher::derive(&bob, &alice.public, "ws-bench").unwrap();
-
-    let out_zip = tmp.path().join("ws_recv.zip");
-    let recv_task = tokio::spawn(async move {
-        receive_bundle_ws_relay(relay_addr, &out_zip, &c_recv)
-            .await
-            .unwrap()
-    });
-
-    let t0 = Instant::now();
-    let send_res = send_bundle_ws_relay(
-        relay_addr,
-        src_bundle,
-        manifest,
-        STREAM_CHUNK_SIZE_64K,
-        &c_send,
-    )
-    .await
-    .unwrap();
-    let recv_res = recv_task.await.unwrap();
-    let _ = relay_handle.await;
-
-    assert_eq!(send_res.sha256_hex, sha);
-    assert_eq!(recv_res.sha256_hex, sha);
-
-    let secs = t0.elapsed().as_secs_f64();
-    (secs * 1000.0, mb_per_sec(size_bytes, secs))
-}
-
-#[tokio::main]
-async fn main() {
-    // Ensure ShareSessionManager touches no workspace dir
+fn main() {
     let _ = ShareSessionManager::new(std::env::temp_dir().join("edms_bench_unused"));
     let _ = SessionInitConfig::new("bench");
 
     println!("==========================================================================");
-    println!(" EDMS Share Real Rust Benchmark: Chunked Disk Infra vs QUIC vs WS Relay   ");
+    println!(" EDMS Share Production Benchmark: Buffered Stream vs IPC + Fast ZIP       ");
     println!("==========================================================================\n");
 
-    println!("1) Disk Chunk + Per-Chunk SHA-256 + Reassemble (16 KB vs 64 KB)");
+    println!("1) Disk Chunk Assembler (`receive_chunk` 32 KiB vs 64 KiB)");
     println!("--------------------------------------------------------------------------");
-    for mb in [1usize, 10, 50] {
+    for mb in [1usize, 10] {
         let bytes = mb * 1024 * 1024;
-        let (ms_16, tp_16) = bench_local_chunk_disk(bytes, 16 * 1024);
+        let (ms_32, tp_32) = bench_local_chunk_disk(bytes, 32 * 1024);
         let (ms_64, tp_64) = bench_local_chunk_disk(bytes, 64 * 1024);
-        let speedup = ms_16 / ms_64.max(1e-6);
         println!(
-            "  {:>2} MB | 16 KB parts: {:>7.2} ms ({:>6.1} MB/s) | 64 KB parts: {:>7.2} ms ({:>6.1} MB/s) | {:.2}x",
-            mb, ms_16, tp_16, ms_64, tp_64, speedup
+            "  {:>2} MB | 32 KB IPC: {:>7.2} ms ({:>5.1} MB/s) | 64 KB IPC: {:>7.2} ms ({:>5.1} MB/s)",
+            mb, ms_32, tp_32, ms_64, tp_64
         );
     }
 
-    println!("\n2) In-Memory Crypto Overhead (SHA-256 only vs X25519+ChaCha20-Poly1305+SHA-256)");
-    println!("--------------------------------------------------------------------------");
-    for mb in [10usize, 50] {
-        let bytes = mb * 1024 * 1024;
-        let (ms_sha, tp_sha) = bench_crypto_slicing(bytes, 64 * 1024, false);
-        let (ms_e2e_64, tp_e2e_64) = bench_crypto_slicing(bytes, 64 * 1024, true);
-        let (ms_e2e_16, tp_e2e_16) = bench_crypto_slicing(bytes, 16 * 1024, true);
-        println!(
-            "  {:>2} MB | SHA-256 (64K): {:>6.2} ms ({:>7.1} MB/s) | AEAD+SHA (64K): {:>6.2} ms ({:>7.1} MB/s) | AEAD+SHA (16K): {:>6.2} ms ({:>7.1} MB/s)",
-            mb, ms_sha, tp_sha, ms_e2e_64, tp_e2e_64, ms_e2e_16, tp_e2e_16
-        );
-    }
-
-    println!("\n3) End-to-End Local Transfer Comparison (Disk-to-Disk Verified SHA-256)");
+    println!("\n2) Disk-to-Disk Assembly Comparison (`ChunkAssembler` vs `ChunkStreamAssembler`)");
     println!("--------------------------------------------------------------------------");
     let tmp = tempdir().unwrap();
     for mb in [1usize, 10, 50] {
@@ -363,17 +187,68 @@ async fn main() {
         let bundle = tmp.path().join(format!("bundle_{mb}mb.zip"));
         let sha = make_deterministic_file(&bundle, bytes);
 
-        let (ms_ipc, tp_ipc) = bench_e2e_current_ipc_model(bytes, &bundle, &sha).await;
+        let (ms_ipc, tp_ipc) = bench_e2e_ipc_model(bytes, &bundle, &sha);
         let (ms_stream, tp_stream) = bench_local_chunk_stream(bytes, &bundle, &sha);
-        let (hs_quic, ms_quic_tls, tp_quic_tls) = bench_e2e_quic(bytes, &bundle, &sha, false).await;
-        let (_, ms_quic_e2e, tp_quic_e2e) = bench_e2e_quic(bytes, &bundle, &sha, true).await;
-        let (ms_ws, tp_ws) = bench_e2e_ws_relay(bytes, &bundle, &sha).await;
 
-        println!("  Payload: {} MB (QUIC loopback handshake: {:.2} ms)", mb, hs_quic);
+        println!("  Payload: {} MB", mb);
         println!("    - Single-File 32KB IPC Model   : {:>8.2} ms ({:>7.1} MB/s)", ms_ipc, tp_ipc);
-        println!("    - 32KB->64KB Stream (1 sync)   : {:>8.2} ms ({:>7.1} MB/s)", ms_stream, tp_stream);
-        println!("    - QUIC 64KB (Native TLS 1.3)   : {:>8.2} ms ({:>7.1} MB/s)", ms_quic_tls, tp_quic_tls);
-        println!("    - QUIC 64KB + X25519 E2E AEAD  : {:>8.2} ms ({:>7.1} MB/s)", ms_quic_e2e, tp_quic_e2e);
-        println!("    - WS Relay 64KB + X25519 AEAD  : {:>8.2} ms ({:>7.1} MB/s)\n", ms_ws, tp_ws);
+        println!("    - 32KB->64KB Stream (1 sync)   : {:>8.2} ms ({:>7.1} MB/s)\n", ms_stream, tp_stream);
+    }
+
+    println!("3) ZIP Packaging Benchmark on 1,500 EQP JSON Files (Compress + Decompress)");
+    println!("--------------------------------------------------------------------------");
+    let eqp_root = tmp.path().join("eqp_sample");
+    let mut raw_total_bytes = 0u64;
+    for i in 0..500 {
+        let d = eqp_root.join("globalEQPData").join(format!("E{i:04}-AAA"));
+        fs::create_dir_all(&d).unwrap();
+        let req = format!(
+            "{{\"eid\":\"E{i:04}-AAA\",\"method\":\"POST\",\"endpoint\":\"https://api.example.com/v1/orders/{i}\",\"headers\":{{\"Content-Type\":\"application/json\",\"Authorization\":\"Bearer sample_token_payload\"}},\"body\":\"{}\"}}",
+            "json_key_value_pattern_".repeat(120)
+        );
+        let resp = format!(
+            "{{\"status\":200,\"ok\":true,\"items\":[{{\"id\":{i},\"data\":\"{}\"}}]}}",
+            "response_payload_record_".repeat(120)
+        );
+        let hdr = "{\"Content-Type\":\"application/json\",\"Cache-Control\":\"no-store\"}";
+        raw_total_bytes += (req.len() + resp.len() + hdr.len()) as u64;
+        fs::write(d.join("qp1_request.json"), req).unwrap();
+        fs::write(d.join("qp1_response.json"), resp).unwrap();
+        fs::write(d.join("qp1_headers.json"), hdr).unwrap();
+    }
+    fs::write(eqp_root.join("repoview-manifest.json"), b"{}").unwrap();
+    println!(
+        "  Raw EQP payload: {:.2} MB across 1,501 files",
+        raw_total_bytes as f64 / (1024.0 * 1024.0)
+    );
+    for (label, mode) in [
+        ("Deflate L6 (old 1T)", ZipCompressionMode::DeflateDefault),
+        ("Deflate L1 (fast 1T)", ZipCompressionMode::FastDeflateSingle),
+        ("Deflate L1 (MT)", ZipCompressionMode::FastDeflateMt),
+        ("Zstd L1 (MT)", ZipCompressionMode::FastZstdMt),
+        ("Stored L0 (no comp)", ZipCompressionMode::Stored),
+    ] {
+        let out = tmp.path().join(format!("pkg_{mode:?}.zip"));
+        let t_comp = Instant::now();
+        let (zip_bytes, _) = create_normalized_zip_with_mode(&eqp_root, &out, mode).unwrap();
+        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+
+        let t_decomp = Instant::now();
+        let mut ar = zip::ZipArchive::new(File::open(&out).unwrap()).unwrap();
+        let mut buf = Vec::with_capacity(8192);
+        for idx in 0..ar.len() {
+            buf.clear();
+            let mut f = ar.by_index(idx).unwrap();
+            std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+        }
+        let decomp_ms = t_decomp.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "    - {:<21} | Compress: {:>6.1} ms | Decompress: {:>6.1} ms | Size: {:>5.2} MB",
+            label,
+            comp_ms,
+            decomp_ms,
+            zip_bytes as f64 / (1024.0 * 1024.0)
+        );
     }
 }

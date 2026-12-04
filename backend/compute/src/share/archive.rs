@@ -25,7 +25,7 @@
 
 use crate::share::session::{compute_file_sha256_streaming, ShareError};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use walkdir::WalkDir;
@@ -34,6 +34,52 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 /// Default buffer capacity for streaming files into the ZIP archive.
 const ARCHIVE_BUFFER_BYTES: usize = 64 * 1024;
+/// Minimum entry count before spawning parallel compression worker threads.
+const MT_ZIP_MIN_ENTRIES: usize = 16;
+
+/// Packaging mode for [`create_normalized_zip_with_mode`].
+///
+/// EDMS Share prioritizes fast compression + fast decompression (low CPU,
+/// modest shrink on JSON) over maximum compression ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZipCompressionMode {
+    /// Multi-threaded Deflate Level 1 — universal `.zip` compatibility with
+    /// low CPU usage and parallel compression across CPU cores.
+    #[default]
+    FastDeflateMt,
+    /// Multi-threaded Zstd Level 1 — fastest compressed compress/decompress
+    /// (readable by Rust `zip::ZipArchive` / `view_io::run_unzip`).
+    FastZstdMt,
+    /// Single-threaded Deflate Level 1.
+    FastDeflateSingle,
+    /// Single-threaded uncompressed `Stored` (Level 0) `.zip`.
+    Stored,
+    /// Legacy single-threaded Deflate default level (Level 6) baseline.
+    DeflateDefault,
+}
+
+impl ZipCompressionMode {
+    fn to_file_options(self) -> SimpleFileOptions {
+        match self {
+            Self::FastDeflateMt | Self::FastDeflateSingle => SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .compression_level(Some(1)),
+            Self::FastZstdMt => SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Zstd)
+                .compression_level(Some(1)),
+            Self::Stored => {
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+            }
+            Self::DeflateDefault => {
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)
+            }
+        }
+    }
+
+    fn is_multithreaded(self) -> bool {
+        matches!(self, Self::FastDeflateMt | Self::FastZstdMt)
+    }
+}
 
 /// Result summary of an audit check on a received `bundle.zip`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +98,8 @@ pub struct ZipAuditReport {
     pub entries: Vec<String>,
 }
 
-/// Normalizes a directory into a portable, standard-compliant ZIP archive.
+/// Normalizes a directory into a portable, standard-compliant ZIP archive using
+/// multi-threaded fast Deflate (Level 1) for high compress/decompress speed.
 ///
 /// Every entry path inside the ZIP is converted to POSIX forward slashes (`/`),
 /// fixing cross-platform extraction issues when archives are created on Windows
@@ -63,6 +110,15 @@ pub fn create_normalized_zip(
     src_dir: &Path,
     output_zip: &Path,
 ) -> Result<(u64, String), ShareError> {
+    create_normalized_zip_with_mode(src_dir, output_zip, ZipCompressionMode::default())
+}
+
+/// Same as [`create_normalized_zip`], with an explicit [`ZipCompressionMode`].
+pub fn create_normalized_zip_with_mode(
+    src_dir: &Path,
+    output_zip: &Path,
+    mode: ZipCompressionMode,
+) -> Result<(u64, String), ShareError> {
     if !src_dir.is_dir() {
         return Err(ShareError::SourceInput(format!(
             "source directory does not exist or is not a directory: {}",
@@ -70,60 +126,132 @@ pub fn create_normalized_zip(
         )));
     }
 
+    let mut entries = collect_normalized_entries(src_dir)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
     let parent_dir = output_zip.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent_dir)?;
 
     let tmp_file = NamedTempFile::new_in(parent_dir)?;
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let options = mode.to_file_options();
 
-    {
-        let writer = BufWriter::with_capacity(ARCHIVE_BUFFER_BYTES, tmp_file.as_file());
-        let mut zip = ZipWriter::new(writer);
-        let mut copy_buf = vec![0u8; ARCHIVE_BUFFER_BYTES];
-
-        for entry in WalkDir::new(src_dir) {
-            let entry = entry.map_err(|e| ShareError::ZipPackage(e.to_string()))?;
-            let path = entry.path();
-
-            if !path.is_file() {
-                continue;
-            }
-
-            let rel_path = path
-                .strip_prefix(src_dir)
-                .map_err(|e| ShareError::ZipPackage(e.to_string()))?;
-
-            // Normalize path separator to forward slash '/'
-            let normalized_name = rel_path
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-
-            zip.start_file(normalized_name, options)
-                .map_err(|e| ShareError::ZipPackage(e.to_string()))?;
-
-            let mut f = BufReader::with_capacity(ARCHIVE_BUFFER_BYTES, File::open(path)?);
-            loop {
-                let n = f.read(&mut copy_buf)?;
-                if n == 0 {
-                    break;
-                }
-                zip.write_all(&copy_buf[..n])?;
-            }
-        }
-
-        zip.finish()
-            .map_err(|e| ShareError::ZipPackage(e.to_string()))?;
+    if mode.is_multithreaded() && entries.len() >= MT_ZIP_MIN_ENTRIES {
+        write_zip_multithreaded(&entries, options, tmp_file.as_file())?;
+    } else {
+        write_zip_single_threaded(&entries, options, tmp_file.as_file())?;
     }
 
-    // Persist atomic file to destination path
+    tmp_file.as_file().sync_all()?;
     tmp_file
         .persist(output_zip)
         .map_err(|e| ShareError::Persist(e.to_string()))?;
 
     // Compute final archive SHA-256 and size in a single streaming pass
     compute_file_sha256_streaming(output_zip)
+}
+
+fn collect_normalized_entries(src_dir: &Path) -> Result<Vec<(String, PathBuf)>, ShareError> {
+    let mut entries = Vec::new();
+    for entry in WalkDir::new(src_dir) {
+        let entry = entry.map_err(|e| ShareError::ZipPackage(e.to_string()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let rel_path = path
+            .strip_prefix(src_dir)
+            .map_err(|e| ShareError::ZipPackage(e.to_string()))?;
+        let normalized_name = rel_path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        entries.push((normalized_name, path.to_path_buf()));
+    }
+    Ok(entries)
+}
+
+fn write_entries_to_zip<W: Write + std::io::Seek>(
+    zip: &mut ZipWriter<W>,
+    entries: &[(String, PathBuf)],
+    options: SimpleFileOptions,
+) -> Result<(), ShareError> {
+    let mut copy_buf = vec![0u8; ARCHIVE_BUFFER_BYTES];
+    for (normalized_name, path) in entries {
+        zip.start_file(normalized_name, options)
+            .map_err(|e| ShareError::ZipPackage(e.to_string()))?;
+        let mut f = File::open(path)?;
+        loop {
+            let n = f.read(&mut copy_buf)?;
+            if n == 0 {
+                break;
+            }
+            zip.write_all(&copy_buf[..n])?;
+        }
+    }
+    Ok(())
+}
+
+fn write_zip_single_threaded(
+    entries: &[(String, PathBuf)],
+    options: SimpleFileOptions,
+    out_file: &File,
+) -> Result<(), ShareError> {
+    let mut zip = ZipWriter::new(out_file);
+    write_entries_to_zip(&mut zip, entries, options)?;
+    zip.finish()
+        .map_err(|e| ShareError::ZipPackage(e.to_string()))?;
+    Ok(())
+}
+
+fn write_zip_multithreaded(
+    entries: &[(String, PathBuf)],
+    options: SimpleFileOptions,
+    out_file: &File,
+) -> Result<(), ShareError> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(entries.len());
+    let shard_size = entries.len().div_ceil(workers);
+
+    let shard_archives: Vec<Result<ZipArchive<Cursor<Vec<u8>>>, ShareError>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = entries
+                .chunks(shard_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+                        write_entries_to_zip(&mut zip, chunk, options)?;
+                        zip.finish_into_readable()
+                            .map_err(|e| ShareError::ZipPackage(e.to_string()))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(ShareError::ZipPackage(
+                            "multi-threaded zip worker panicked".into(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+
+    let mut final_zip = ZipWriter::new(out_file);
+    for shard_res in shard_archives {
+        let shard = shard_res?;
+        final_zip
+            .merge_archive(shard)
+            .map_err(|e| ShareError::ZipPackage(e.to_string()))?;
+    }
+    final_zip
+        .finish()
+        .map_err(|e| ShareError::ZipPackage(e.to_string()))?;
+    Ok(())
 }
 
 /// Audits a `bundle.zip` archive prior to importing it into EDMS.
@@ -327,5 +455,46 @@ mod tests {
         assert_eq!(placed, expected);
         assert!(expected.is_file());
         assert!(!zip_path.exists()); // Original moved
+    }
+
+    #[test]
+    fn test_multithreaded_fast_zip_and_zstd_extract_cleanly() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("eqp_col");
+        for i in 0..48 {
+            let eid_dir = src.join("globalEQPData").join(format!("E{i:04}-AAA"));
+            fs::create_dir_all(&eid_dir).unwrap();
+            fs::write(
+                eid_dir.join("qp1_request.json"),
+                format!(r#"{{"eid":"E{i:04}","payload":"repeated_json_keys_for_fast_compress_{i}"}}"#),
+            )
+            .unwrap();
+        }
+        fs::write(src.join("repoview-manifest.json"), b"{}").unwrap();
+
+        for mode in [
+            ZipCompressionMode::FastDeflateMt,
+            ZipCompressionMode::FastZstdMt,
+            ZipCompressionMode::Stored,
+        ] {
+            let out_zip = dir.path().join(format!("bundle_{mode:?}.zip"));
+            let (size, sha) = create_normalized_zip_with_mode(&src, &out_zip, mode).unwrap();
+            assert!(size > 0);
+
+            let report = audit_bundle_zip(&out_zip, &sha).unwrap();
+            assert!(report.has_manifest);
+            assert_eq!(report.entry_count, 49);
+
+            let mut archive = ZipArchive::new(File::open(&out_zip).unwrap()).unwrap();
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                assert!(!entry.name().contains('\\'));
+                if entry.name() == "globalEQPData/E0007-AAA/qp1_request.json" {
+                    let mut text = String::new();
+                    entry.read_to_string(&mut text).unwrap();
+                    assert!(text.contains("E0007"));
+                }
+            }
+        }
     }
 }
